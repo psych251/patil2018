@@ -238,10 +238,28 @@ tab_flags <- function(participants, trials) {
     select(participant_id, trial_index, tab_switch, tab_excluded)
 }
 
+# Chance-level item memory (Phase 2 exclusion, row 2 of "Changes from Phase 1"). A participant
+# is at chance if their item hit rate is not significantly higher than their false-alarm rate:
+# one-sided Fisher's exact test on their old/new image x "old"/"new" response table, p >= .05.
+# All test trials with a response count; any key other than D (F, J, K, L) is an "old" response.
+chance_test <- function(trials) {
+  trials |>
+    filter(task == "retrieval", !timed_out) |>
+    group_by(participant_id) |>
+    summarise(hits = sum(is_old & judgment == "old"), n_old = sum(is_old),
+              fas  = sum(!is_old & judgment == "old"), n_new = sum(!is_old), .groups = "drop") |>
+    mutate(hit_rate = hits / n_old, fa_rate = fas / n_new,
+           p_chance = pmap_dbl(list(hits, n_old, fas, n_new), function(h, a, f, b)
+             fisher.test(matrix(c(h, a - h, f, b - f), 2), alternative = "greater")$p.value),
+           at_chance = p_chance >= .05)
+}
+
 # Load one phase's exported data and apply the exclusion rule. Returns NULL if that phase
 # has not been exported yet, which is how every section below knows to skip itself.
 # `since`: keep only sessions started on or after this time (NULL keeps every session).
-read_phase <- function(id, since = NULL) {
+# `chance_exclusion`: also exclude participants at chance (chance_test() above). TRUE for
+# Phase 2 only, where it is preregistered; Phase 1 keeps its preregistered rules.
+read_phase <- function(id, since = NULL, chance_exclusion = FALSE) {
   dir <- file.path("..", "data", "raw", id)
   if (!all(file.exists(file.path(dir, c("participants.csv", "trials.csv"))))) return(NULL)
   participants <- read_csv(file.path(dir, "participants.csv"), show_col_types = FALSE)
@@ -265,7 +283,8 @@ read_phase <- function(id, since = NULL) {
   #   - fewer than `min_test_trials` test trials (set at the top; 484 = a full session),
   #   - no response to any test trial (what a device without a keyboard produces),
   # and the tab-switch rule from the Analysis plan (see tab_flags() above):
-  #   - more than `max_tab_trial_prop` of test trials tab_excluded.
+  #   - more than `max_tab_trial_prop` of test trials tab_excluded,
+  # and, when `chance_exclusion` is TRUE (Phase 2), item memory at chance (chance_test()).
   post <- trials |>
     filter(task == "post_study") |>
     mutate(resp = map(response, ~ fromJSON(.x))) |>
@@ -279,15 +298,19 @@ read_phase <- function(id, since = NULL) {
               n_responded = sum(!as.logical(timed_out)),
               prop_tab    = mean(tab_excluded),
               .groups = "drop")
+  chance <- chance_test(trials) |> select(participant_id, p_chance, at_chance)
   checked <- complete |>
     left_join(ret, by = "participant_id") |>
     left_join(post, by = "participant_id") |>
+    left_join(chance, by = "participant_id") |>
     mutate(excl_short       = is.na(n_retrieval) | n_retrieval < min_test_trials,
            excl_no_response = !excl_short & n_responded == 0,
            excl_prior       = prior_participation %in% "Yes",
            excl_drowsy      = drowsiness %in% "Throughout most of the study",
            excl_tab         = coalesce(prop_tab > max_tab_trial_prop, FALSE),
-           excluded         = excl_short | excl_no_response | excl_prior | excl_drowsy | excl_tab)
+           excl_chance      = chance_exclusion & coalesce(at_chance, FALSE),
+           excluded         = excl_short | excl_no_response | excl_prior | excl_drowsy | excl_tab |
+                                excl_chance)
   keep <- checked |> filter(!excluded)
 
   list(participants = participants, trials = trials, errors = errors,
@@ -394,7 +417,7 @@ comparison_plot <- function(...) {
 }
 
 phase1 <- read_phase(experiment_id, since = phase1_start)
-phase2 <- read_phase(experiment_id_phase2)
+phase2 <- read_phase(experiment_id_phase2, chance_exclusion = TRUE)
 have_data   <- !is.null(phase1)
 have_phase2 <- !is.null(phase2)
 ```
@@ -877,23 +900,9 @@ Results show that four additional participants would be excluded by the rule, wh
 ```{r}
 #| label: exploratory-chance-exclusion
 #| eval: !expr have_data
-# Sensitivity analysis: the chance-level exclusion proposed for Phase 2, applied to Phase 1
-# (not preregistered for Phase 1, so exploratory). A participant fails if their item hit rate
-# is not significantly higher than their false-alarm rate: one-sided Fisher's exact test on
-# their old/new image x "old"/"new" response table, p >= .05. All test trials with a response
-# count; any key other than D (F, J, K, L) is an "old" response.
-chance_test <- function(d) {
-  d$trials |>
-    filter(task == "retrieval", !timed_out) |>
-    group_by(participant_id) |>
-    summarise(hits = sum(is_old & judgment == "old"), n_old = sum(is_old),
-              fas  = sum(!is_old & judgment == "old"), n_new = sum(!is_old), .groups = "drop") |>
-    mutate(hit_rate = hits / n_old, fa_rate = fas / n_new,
-           p_chance = pmap_dbl(list(hits, n_old, fas, n_new), function(h, a, f, b)
-             fisher.test(matrix(c(h, a - h, f, b - f), 2), alternative = "greater")$p.value),
-           at_chance = p_chance >= .05)
-}
-chance <- chance_test(phase1) |> filter(participant_id %in% keep$participant_id)
+# Sensitivity analysis: the Phase 2 chance-level exclusion (chance_test(), under Key
+# statistics) applied to Phase 1, where it was not preregistered, so exploratory.
+chance <- chance_test(phase1$trials) |> filter(participant_id %in% keep$participant_id)
 newly_excluded <- chance$participant_id[chance$at_chance]
 
 fmt_ci <- function(r) if (is.null(r) || is.na(r$ci_low)) "-" else
@@ -1093,6 +1102,21 @@ if (!is.null(p2_stats) && !is.na(p2_stats$p)) {
               100 * p2_stats$estimate, 100 * p2_stats$ci_low, 100 * p2_stats$ci_high,
               as.integer(p2_stats$df), p2_stats$F, p_text))
 }
+```
+
+```{r}
+#| label: phase2-exclusions
+#| eval: !expr have_phase2
+# Why completed Phase 2 sessions were excluded (a session can meet more than one criterion).
+phase2$checked |>
+  summarise(!!sprintf("Shortened session (< %d test trials)", min_test_trials) := sum(excl_short),
+            `No response to any test trial`        = sum(excl_no_response),
+            `Prior participation`                   = sum(excl_prior),
+            `Drowsy throughout`                     = sum(excl_drowsy),
+            !!sprintf("Tab switches on > %.0f%% of test trials", 100 * max_tab_trial_prop) := sum(excl_tab),
+            `Item memory at chance (Fisher p >= .05)` = sum(excl_chance)) |>
+  pivot_longer(everything(), names_to = "Reason", values_to = "Completed sessions excluded") |>
+  knitr::kable(caption = "Phase 2: exclusions among completed sessions.")
 ```
 
 ```{r}
